@@ -158,20 +158,8 @@ int wmain(int argc,wchar_t* argv[]) {
             L"PreviousTime="+e.prevText+L"; NewTime="+e.newText+L"."); }
         else Add(f,e,L"REVIEW",L"4616 unchanged time fields",L"PreviousTime equals NewTime; inspect raw event.");
     }
-    // Corroborating System Kernel-General event ID 1 markers.
-    for(const auto&e:sys) if(e.id==1)
-        Add(f,e,L"INFO",L"System Kernel-General event 1",L"Potential clock-change corroboration; inspect OldTime/NewTime payload.");
-    // Cross-channel interval heuristic. RecordIDs are channel-local and are not compared.
-    for(const auto&s:sec) if(s.id==4616&&s.hasPrev&&s.hasNext&&Ticks(s.next)<Ticks(s.prev)) {
-        auto correlate=[&](const std::vector<Ev>& v) {
-            for(const auto&e:v) if(e.hasTime&&Ticks(e.time)>=Ticks(s.next)&&Ticks(e.time)<=Ticks(s.prev))
-                Add(f,e,L"REVIEW",L"Timestamp inside backward-adjustment interval",
-                    L"Associated with Security 4616 RecordID="+std::to_wstring(s.rid)+
-                    L" (PreviousTime="+s.prevText+L", NewTime="+s.newText+
-                    L"). Interval membership is a heuristic, not proof of event-generation time.");
-        };
-        correlate(sec); correlate(sys);
-    }
+    // Report only actual timestamp-order reversals and Security 4616 clock-change events.
+    // Do not emit ordinary Kernel-General markers or unrelated events in the time interval.
     std::wstring report=argc==4?argv[3]:L"EventLogTimeAnalyzer-report.csv";
     std::wofstream o(report,std::ios::trunc);
     if(!o) { std::wcerr<<L"Cannot create report: "<<report<<L"\n"; return 1; }
