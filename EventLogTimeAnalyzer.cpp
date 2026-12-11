@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <sstream>
 #pragma comment(lib, "wevtapi.lib")
 
 struct Ev {
