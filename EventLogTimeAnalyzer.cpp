@@ -20,7 +20,8 @@ struct Ev {
     bool hasTime=false, hasPrev=false, hasNext=false;
 };
 struct Finding {
-    std::wstring level, channel, timestamp, kind, detail;
+    std::wstring level, channel, timestamp, previousRecordTime;
+    std::wstring previousClockTime, newClockTime, backwardDuration, kind, detail;
     unsigned long long rid=0;
     unsigned id=0;
 };
@@ -47,10 +48,36 @@ static bool Iso(const std::wstring& s,FILETIME& ft) {
     if(swscanf_s(s.c_str(),L"%4d-%2d-%2dT%2d:%2d:%2d",&y,&m,&d,&h,&n,&sec)!=6) return false;
     SYSTEMTIME st{}; st.wYear=(WORD)y; st.wMonth=(WORD)m; st.wDay=(WORD)d;
     st.wHour=(WORD)h; st.wMinute=(WORD)n; st.wSecond=(WORD)sec;
-    return SystemTimeToFileTime(&st,&ft)!=0;
+    if(!SystemTimeToFileTime(&st,&ft)) return false;
+    // Preserve up to seven fractional digits (100 ns precision) when present.
+    size_t dot=s.find(L'.');
+    if(dot!=s.npos) {
+        unsigned long long frac=0; size_t digits=0;
+        for(size_t i=dot+1;i<s.size()&&digits<7&&s[i]>=L'0'&&s[i]<=L'9';++i,++digits)
+            frac=frac*10+static_cast<unsigned>(s[i]-L'0');
+        while(digits++<7) frac*=10;
+        ULARGE_INTEGER u{}; u.LowPart=ft.dwLowDateTime; u.HighPart=ft.dwHighDateTime;
+        u.QuadPart+=frac; ft.dwLowDateTime=u.LowPart; ft.dwHighDateTime=u.HighPart;
+    }
+    return true;
 }
 static unsigned long long Ticks(const FILETIME& f) {
     ULARGE_INTEGER u{}; u.LowPart=f.dwLowDateTime; u.HighPart=f.dwHighDateTime; return u.QuadPart;
+}
+static std::wstring Duration(unsigned long long ticks) {
+    // FILETIME units are 100 ns. Report elapsed time as days HH:MM:SS.mmm.
+    const unsigned long long ms=ticks/10000ULL;
+    const unsigned long long days=ms/86400000ULL;
+    const unsigned long long hours=(ms/3600000ULL)%24ULL;
+    const unsigned long long minutes=(ms/60000ULL)%60ULL;
+    const unsigned long long seconds=(ms/1000ULL)%60ULL;
+    const unsigned long long millis=ms%1000ULL;
+    std::wostringstream out;
+    if(days) out<<days<<L"d ";
+    out<<std::setfill(L'0')<<std::setw(2)<<hours<<L":"
+       <<std::setw(2)<<minutes<<L":"<<std::setw(2)<<seconds
+       <<L"."<<std::setw(3)<<millis;
+    return out.str();
 }
 static bool Xml(EVT_HANDLE h,std::wstring& s) {
     DWORD n=0,p=0; EvtRender(nullptr,h,EvtRenderEventXml,0,nullptr,&n,&p);
@@ -89,17 +116,27 @@ static std::wstring Csv(const std::wstring& s) {
     std::wstring z=L"\""; for(wchar_t c:s) { if(c==L'"') z+=L"\"\""; else if(c==L'\r'||c==L'\n') z+=L' '; else z+=c; } return z+L"\"";
 }
 static void Add(std::vector<Finding>& f,const Ev&e,const std::wstring& lev,
-                const std::wstring& kind,const std::wstring& detail) {
-    f.push_back({lev,e.channel,e.timestamp,kind,detail,e.rid,e.id});
+                const std::wstring& kind,const std::wstring& detail,
+                const std::wstring& previousRecordTime=L"",
+                const std::wstring& previousClockTime=L"",
+                const std::wstring& newClockTime=L"",
+                const std::wstring& backwardDuration=L"") {
+    f.push_back({lev,e.channel,e.timestamp,previousRecordTime,
+                 previousClockTime,newClockTime,backwardDuration,
+                 kind,detail,e.rid,e.id});
 }
 static void CheckOrder(const std::vector<Ev>& v,std::vector<Finding>& f) {
     const unsigned long long tol=2ULL*10000000ULL; // two-second tolerance
     for(size_t i=1;i<v.size();++i) if(v[i-1].hasTime&&v[i].hasTime&&v[i].rid>v[i-1].rid) {
         auto a=Ticks(v[i-1].time),b=Ticks(v[i].time);
-        if(b+tol<a) Add(f,v[i],L"HIGH",L"Record-order timestamp reversal",
-            L"Previous RecordID="+std::to_wstring(v[i-1].rid)+L" at "+v[i-1].timestamp+
-            L"; current timestamp="+v[i].timestamp+L"; backward delta about "+
-            std::to_wstring((a-b)/10000000ULL)+L" seconds.");
+        if(b+tol<a) {
+            const auto delta=a-b;
+            Add(f,v[i],L"HIGH",L"Record-order timestamp reversal",
+                L"Previous RecordID="+std::to_wstring(v[i-1].rid)+L"; previous record time="+
+                v[i-1].timestamp+L"; current record time="+v[i].timestamp+
+                L"; backward duration="+Duration(delta)+L".",
+                v[i-1].timestamp,L"",L"",Duration(delta));
+        }
     }
 }
 int wmain(int argc,wchar_t* argv[]) {
@@ -113,7 +150,9 @@ int wmain(int argc,wchar_t* argv[]) {
         if(!e.hasPrev||!e.hasNext) { ++unparsed; Add(f,e,L"REVIEW",L"4616 fields not parsed",L"Could not parse PreviousTime/NewTime; inspect event XML."); continue; }
         auto a=Ticks(e.prev),b=Ticks(e.next);
         if(b<a) { ++back; Add(f,e,L"HIGH",L"4616 clock moved backward",
-            L"PreviousTime="+e.prevText+L"; NewTime="+e.newText+L"; backward delta about "+std::to_wstring((a-b)/10000000ULL)+L" seconds."); }
+            L"Event record time="+e.timestamp+L"; PreviousTime="+e.prevText+
+            L"; NewTime="+e.newText+L"; backward duration="+Duration(a-b)+L".",
+            L"",e.prevText,e.newText,Duration(a-b)); }
         else if(b>a) { ++forward; Add(f,e,L"INFO",L"4616 clock moved forward",
             L"PreviousTime="+e.prevText+L"; NewTime="+e.newText+L"."); }
         else Add(f,e,L"REVIEW",L"4616 unchanged time fields",L"PreviousTime equals NewTime; inspect raw event.");
@@ -135,9 +174,12 @@ int wmain(int argc,wchar_t* argv[]) {
     std::wstring report=argc==4?argv[3]:L"EventLogTimeAnalyzer-report.csv";
     std::wofstream o(report,std::ios::trunc);
     if(!o) { std::wcerr<<L"Cannot create report: "<<report<<L"\n"; return 1; }
-    o<<L"Severity,Channel,EventRecordID,EventID,TimeCreated,Finding,Details\r\n";
+    o<<L"Severity,Channel,EventRecordID,EventID,EventRecordTime,PreviousRecordTime,"
+        L"PreviousClockTime,NewClockTime,BackwardDuration,Finding,Details\r\n";
     for(const auto&x:f) o<<Csv(x.level)<<L","<<Csv(x.channel)<<L","<<x.rid<<L","<<x.id<<L","
-        <<Csv(x.timestamp)<<L","<<Csv(x.kind)<<L","<<Csv(x.detail)<<L"\r\n";
+        <<Csv(x.timestamp)<<L","<<Csv(x.previousRecordTime)<<L","
+        <<Csv(x.previousClockTime)<<L","<<Csv(x.newClockTime)<<L","
+        <<Csv(x.backwardDuration)<<L","<<Csv(x.kind)<<L","<<Csv(x.detail)<<L"\r\n";
     o.close();
     std::wcout<<L"Security events: "<<sec.size()<<L"\nSystem events: "<<sys.size()
         <<L"\n4616 backward changes: "<<back<<L"\n4616 forward changes: "<<forward
